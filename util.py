@@ -105,6 +105,15 @@ def getTimeoutAction(resp):
     userId, channel, username = regex.groups()
     return username.strip()
 
+# Twitch sends RECONNECT before restarting the server we're connected to.
+reconnectRegex = r'^(@\S+ )?:tmi\.twitch\.tv RECONNECT\b'
+def isReconnect(line):
+    return re.search(reconnectRegex, line) != None
+
+# Twitch rejected our PASS/NICK.
+def isLoginFailure(line):
+    return " NOTICE * :" in line and ("Login authentication failed" in line or "Improperly formatted auth" in line)
+
 # Check if the bot is being whispered.
 whisperRegex = r'(@.*):(.*)\!.*@.*\.tmi\.twitch\.tv WHISPER .* :(.*)'
 def isWhisper(message):
@@ -145,10 +154,10 @@ def isUserIgnored(user, ignoredUsers):
 
 # Send a message in the chat.
 def sendMessage(sock, channel, message):
-    sock.send("PRIVMSG #{} :{}\r\n".format(channel, message).encode("utf-8"))
+    sock.sendall("PRIVMSG #{} :{}\r\n".format(channel, message).encode("utf-8"))
 
 def sendMaintenance(sock, channel, message):
-    sock.send("PRIVMSG #{} :{}\r\n".format(channel, "Maintenance Message: " + message).encode("utf-8"))
+    sock.sendall("PRIVMSG #{} :{}\r\n".format(channel, "Maintenance Message: " + message).encode("utf-8"))
 
 # -------------------------------------------------
 # Admin messages. Returns true if an admin message was handled.
