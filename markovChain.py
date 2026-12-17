@@ -1,4 +1,5 @@
 from conf import Conf
+import auth
 import util
 import datalayer
 import socket
@@ -18,6 +19,8 @@ BACKOFF_START = 2
 BACKOFF_MAX = 300
 # A connection that lasted this long counts as healthy, so the backoff starts over.
 STABLE_AFTER = 60
+# Twitch asks apps to check their token this often.
+VALIDATE_EVERY = 3600
 
 
 class Reconnect(Exception):
@@ -34,6 +37,9 @@ def send(sock, text):
 
 # Open the socket and authenticate with the server.
 def connect(channel):
+    # Fetch (and refresh if needed) before opening the socket, so a token problem
+    # doesn't leave a half-open connection behind.
+    token = auth.getToken(Conf.nickname)
     sock = socket.create_connection((Conf.server, Conf.port), timeout=RECV_TIMEOUT)
     sock.settimeout(RECV_TIMEOUT)
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
@@ -42,7 +48,7 @@ def connect(channel):
     send(sock, "CAP REQ :twitch.tv/commands")
     # We want to see user tags.
     send(sock, "CAP REQ :twitch.tv/tags")
-    send(sock, f"PASS {Conf.token}")
+    send(sock, f"PASS oauth:{token}")
     send(sock, f"NICK {Conf.nickname}")
     send(sock, f"JOIN #{channel}")
     return sock
@@ -53,7 +59,15 @@ def runConnection(sock, conn, confDict, ignoredUsers, channel, state):
     buffer = b""
     lastHeard = time.monotonic()
     pingSentAt = None
+    lastValidated = time.monotonic()
     while True:
+        if time.monotonic() - lastValidated > VALIDATE_EVERY:
+            lastValidated = time.monotonic()
+            try:
+                auth.validate(Conf.nickname)
+            except auth.AuthError as e:
+                # The open connection keeps working; the next connect will try again.
+                log("Token check failed:", e)
         try:
             data = sock.recv(4096)
         except socket.timeout:
@@ -92,7 +106,13 @@ def handleLine(line, sock, conn, confDict, ignoredUsers, channel, state):
     if util.isReconnect(line):
         raise Reconnect("Twitch asked us to reconnect.")
     if util.isLoginFailure(line):
-        log("Twitch rejected the login. Check the nickname and token in conf.py.")
+        # Twitch closes the connection after this. Get a new token for the next try.
+        log("Twitch rejected the login for", Conf.nickname + ". Refreshing the token.")
+        try:
+            auth.refresh(Conf.nickname)
+        except auth.AuthError as e:
+            log(e)
+        raise Reconnect("Login rejected.")
 
     try:
         handleMessage(line, sock, conn, confDict, ignoredUsers, channel, state)
@@ -186,6 +206,9 @@ def main():
             runConnection(sock, conn, confDict, ignoredUsers, channel, state)
         except Reconnect as e:
             log("Disconnected:", e)
+        except auth.AuthError as e:
+            # No token: keep retrying slowly, so adding one with auth.py brings the bot up.
+            log("Can't log in:", e)
         except OSError as e:
             # Covers DNS failures, refused/reset connections and socket timeouts.
             log("Connection error:", repr(e))
