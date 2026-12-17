@@ -1,22 +1,19 @@
 """Twitch login for the bot accounts, using OAuth Device Code Flow with a Confidential app.
 
-One-time setup, from a shell on the server:
-    python auth.py app            # save the Twitch app's Client ID and Client Secret (once, shared by all bots)
-    python auth.py add <login>    # authorize one bot account (once per account)
-    python auth.py check <login>  # show whether an account's token works
+One-time setup, from a shell on the server (see nj.py):
+    python3 nj.py app               # save the Twitch app's Client ID and Client Secret (once, shared by all bots)
+    python3 nj.py bot add <login>   # authorize one bot account (once per account)
+    python3 nj.py bot check         # show whether each account's token works
 
-After that the bot calls getToken(login), which refreshes the access token by itself.
+After that the service calls getToken(login), which refreshes the access token by itself.
 The server only makes outbound HTTPS calls: you approve the login in any browser.
 
-Tokens are kept per bot account (not per channel) in Conf.tokenDir, so one process
-running many channels can share them. Every call is blocking but thread-safe: from
-asyncio code, call them with asyncio.to_thread(...).
+Tokens are kept per bot account (not per channel) in Conf.tokenDir, one file each, so
+every channel a bot is in shares them. Every call is blocking and thread-safe.
 """
 from conf import Conf
-import getpass
 import json
 import os
-import sys
 import threading
 import time
 import urllib.error
@@ -24,7 +21,7 @@ import urllib.parse
 import urllib.request
 
 try:
-    import fcntl  # Linux: lets separate bot processes share one account's tokens safely.
+    import fcntl  # Linux: lets the service and nj.py share an account's tokens safely.
 except ImportError:
     fcntl = None
 
@@ -43,10 +40,10 @@ class AuthError(Exception):
 
 
 class NeedsAuthorization(AuthError):
-    """No usable tokens for this account: someone has to run `python auth.py add <login>`."""
+    """No usable tokens for this account: someone has to authorize it again."""
 
     def __init__(self, login, reason):
-        super().__init__(f"{reason} Run on the server: python auth.py add {login}")
+        super().__init__(f"{reason} Run on the server: python3 nj.py bot auth {login}")
         self.login = login
 
 
@@ -91,7 +88,7 @@ def _tokenFile(login):
 def _app():
     app = _readJson("app.json")
     if not app or not app.get("client_id") or not app.get("client_secret"):
-        raise AuthError(f"No Twitch app saved in {tokenDir()}. Run on the server: python auth.py app")
+        raise AuthError(f"No Twitch app saved in {tokenDir()}. Run on the server: python3 nj.py app")
     return app
 
 
@@ -264,33 +261,23 @@ def authorize(login, say=print):
     say(f"Saved tokens for {login} in {tokenDir()}.")
 
 
-def _main(argv):
-    usage = "Usage: python auth.py app | add <login> | check <login>"
-    if len(argv) < 1:
-        print(usage)
-        return 2
-    try:
-        if argv[0] == "app" and len(argv) == 1:
-            print("From https://dev.twitch.tv/console/apps (Category: Chat Bot, Client Type: Confidential).")
-            clientId = input("Client ID: ")
-            clientSecret = getpass.getpass("Client Secret (not shown): ")
-            saveApp(clientId, clientSecret)
-            print(f"Saved in {_path('app.json')}.")
-        elif argv[0] == "add" and len(argv) == 2:
-            authorize(argv[1])
-        elif argv[0] == "check" and len(argv) == 2:
-            validate(argv[1])
-            tokens = _readJson(_tokenFile(argv[1]))
-            left = (tokens["expires_at"] - time.time()) / 3600
-            print(f"{argv[1]}: token works, {left:.1f}h left (refreshes by itself), scopes: {' '.join(tokens['scopes'])}")
-        else:
-            print(usage)
-            return 2
-    except AuthError as e:
-        print("Error:", e)
-        return 1
-    return 0
+def hasTokens(login):
+    return _readJson(_tokenFile(login)) is not None
 
 
-if __name__ == "__main__":
-    sys.exit(_main(sys.argv[1:]))
+def tokenInfo(login):
+    """The saved token file's contents (with the tokens themselves left out), or None."""
+    tokens = _readJson(_tokenFile(login))
+    if tokens is None:
+        return None
+    return {k: v for k, v in tokens.items() if k not in ("access_token", "refresh_token")}
+
+
+def forget(login):
+    """Delete an account's saved tokens. Returns whether there were any."""
+    with _AccountLock(login):
+        try:
+            os.remove(_path(_tokenFile(login)))
+            return True
+        except FileNotFoundError:
+            return False
